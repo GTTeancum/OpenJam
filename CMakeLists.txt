@@ -55,6 +55,8 @@ set(NBAJAMOFE_SOURCES
     src/video_tab.cpp
     src/render_capture.cpp
     src/graphics_backend.cpp
+    src/frame_probe.cpp
+    src/camera_probe.cpp
 )
 
 # The watchdog reads stuck threads through Windows' thread and exception

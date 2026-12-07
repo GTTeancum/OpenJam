@@ -1,0 +1,99 @@
+diff -ruN a/include/rex/ui/window_sdl.h b/include/rex/ui/window_sdl.h
+--- a/include/rex/ui/window_sdl.h	2026-12-06 23:54:58.897143900 -0600
++++ b/include/rex/ui/window_sdl.h	2026-12-06 23:54:58.292579000 -0600
+@@ -35,6 +35,10 @@
+ 
+   // Current display mode for this open window. UI thread only; 0 if unknown.
+   double GetCurrentDisplayRefreshRate() const;
++  // Size of the window when not fullscreen, in logical pixels; applied at once
++  // when windowed, otherwise on leaving fullscreen. Never larger than the
++  // display's usable area. UI thread only.
++  void SetWindowedSize(uint32_t logical_width, uint32_t logical_height);
+   bool SetRelativeMouseMode(bool enable) override;
+   bool WarpMouseToCenter(int32_t& x_out, int32_t& y_out) override;
+ 
+@@ -73,6 +77,7 @@
+   // event handler.
+   void PerformClose();
+   void DestroySDLWindow();
++  void FitWindowToDisplay();
+ 
+   void ApplyCursorVisibilityNow();
+   void ApplyTextInputActiveNow();
+@@ -84,6 +89,8 @@
+ 
+   SDL_Window* sdl_window_ = nullptr;
+   SDL_WindowID sdl_window_id_ = 0;
++  uint32_t windowed_logical_width_ = 0;  // 0 = the size it was created with
++  uint32_t windowed_logical_height_ = 0;
+   std::atomic<bool> paint_pending_{false};
+   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
+   SDL_TimerID cursor_hide_timer_ = 0;
+diff -ruN a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+--- a/src/ui/window_sdl.cpp	2026-12-06 23:54:58.906150700 -0600
++++ b/src/ui/window_sdl.cpp	2026-12-06 23:54:58.125117600 -0600
+@@ -184,6 +184,9 @@
+   ApplyTextInputActiveNow();
+   ApplyCursorVisibilityNow();
+   SDL_ShowWindow(sdl_window_);
++  if (!IsFullscreen()) {
++    FitWindowToDisplay();
++  }
+ 
+   // Actualize state for the common Window code. Listener dispatch is handled
+   // by Window::Open after OpenImpl returns; these only record initial state.
+@@ -314,6 +317,54 @@
+     return;
+   }
+   SDL_SetWindowFullscreen(sdl_window_, IsFullscreen());
++  if (!IsFullscreen()) {
++    SDL_SyncWindow(sdl_window_);  // leaving fullscreen is asynchronous
++    FitWindowToDisplay();
++  }
++}
++
++void WindowSDL::SetWindowedSize(uint32_t logical_width, uint32_t logical_height) {
++  windowed_logical_width_ = logical_width;
++  windowed_logical_height_ = logical_height;
++  if (sdl_window_ && !IsFullscreen()) {
++    FitWindowToDisplay();
++  }
++}
++
++void WindowSDL::FitWindowToDisplay() {
++  const uint32_t logical_width =
++      windowed_logical_width_ ? windowed_logical_width_ : GetDesiredLogicalWidth();
++  const uint32_t logical_height =
++      windowed_logical_height_ ? windowed_logical_height_ : GetDesiredLogicalHeight();
++#if REX_PLATFORM_MAC
++  int width = int(logical_width);
++  int height = int(logical_height);
++#else
++  int width = int(SizeToPhysical(logical_width));
++  int height = int(SizeToPhysical(logical_height));
++#endif
++  SDL_Rect usable{};
++  const SDL_DisplayID display = SDL_GetDisplayForWindow(sdl_window_);
++  if (!display || !SDL_GetDisplayUsableBounds(display, &usable)) {
++    SDL_SetWindowSize(sdl_window_, width, height);
++    return;
++  }
++  // Leave room for the title bar and borders, and keep the chosen shape.
++  int top = 0, left = 0, bottom = 0, right = 0;
++  SDL_GetWindowBordersSize(sdl_window_, &top, &left, &bottom, &right);
++  const int room_width = usable.w - left - right;
++  const int room_height = usable.h - top - bottom;
++  if (room_width > 0 && room_height > 0 && (width > room_width || height > room_height)) {
++    const double scale =
++        std::min(double(room_width) / width, double(room_height) / height);
++    width = int(width * scale);
++    height = int(height * scale);
++  }
++  SDL_RestoreWindow(sdl_window_);  // a maximized window ignores a new size
++  SDL_SetWindowSize(sdl_window_, width, height);
++  SDL_SetWindowPosition(sdl_window_, usable.x + left + (room_width - width) / 2,
++                        usable.y + top + (room_height - height) / 2);
++  REXLOG_INFO("window: {}x{} (display usable {}x{})", width, height, usable.w, usable.h);
+ }
+ 
+ void WindowSDL::ApplyNewTitle() {

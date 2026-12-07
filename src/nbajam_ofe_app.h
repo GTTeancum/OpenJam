@@ -27,6 +27,7 @@
 #include "watchdog.h"
 #include "window_title.h"
 
+#include <rex/ui/window_sdl.h>
 #include <rex/cvar.h>
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
@@ -227,6 +228,7 @@ class NbajamOfeApp : public rex::ReXApp {
       const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) override {
     // The window is open on its display, but the guest has not sampled its mode.
     NbaConfigureDisplayRefresh(window());
+    NbaKeepGuestPictureShape();
     return rex::ReXApp::OnFinalizePaths(defaults, std::move(resume));
   }
 
@@ -252,6 +254,12 @@ class NbajamOfeApp : public rex::ReXApp {
     // be switched from the window's; see src/video_settings.cpp.
     NbaVideoUseUiThread([this](std::function<void()> fn) {
       app_context().CallInUIThread(std::move(fn));
+    });
+    NbaVideoUseResize([this](int width, int height) {
+      // Window::Create on this SDK always makes a WindowSDL.
+      if (window()) {
+        static_cast<rex::ui::WindowSDL*>(window())->SetWindowedSize(width, height);
+      }
     });
     // Said here rather than where it is decided, because paths are resolved
     // before logging exists.

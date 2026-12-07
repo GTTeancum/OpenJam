@@ -1,0 +1,125 @@
+diff -ruN a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+--- a/src/ui/presenter.cpp	2026-12-06 23:14:41.218305600 -0600
++++ b/src/ui/presenter.cpp	2026-12-06 23:14:40.408406100 -0600
+@@ -32,6 +32,16 @@
+ REXCVAR_DEFINE_BOOL(present_letterbox, true, "UI/Presenter",
+                     "Enable letterboxing for non-native aspect ratios");
+ 
++REXCVAR_DEFINE_BOOL(present_ultrawide, false, "UI/Presenter",
++                    "Show the guest frame at 21:9 (set by the game's camera hook)");
++
++REXCVAR_DEFINE_BOOL(present_boot_black, false, "UI/Presenter",
++                    "Keep the picture black while the game boots, until its first video");
++
++REXCVAR_DEFINE_BOOL(present_ultrawide_sweep, false, "UI/Presenter",
++                    "While true, the match has begun: the presenter plays the retro "
++                    "16:9 -> 21:9 opening sweep once, on this flag's rising edge");
++
+ REXCVAR_DEFINE_INT32(present_safe_area_x, 90, "UI/Presenter",
+                      "Horizontal safe area percentage (0-100)")
+     .range(0, 100);
+@@ -556,6 +566,14 @@
+   writable_properties.frontbuffer_height = frontbuffer_height;
+   writable_properties.display_aspect_ratio_x = display_aspect_ratio_x;
+   writable_properties.display_aspect_ratio_y = display_aspect_ratio_y;
++  // OpenJam ultrawide: the game's camera hook widens the 3D view to 21:9, so
++  // the 16:9 frame has to be shown at 21:9 (see src/camera_probe.cpp).
++  // The game turns it on only while a 3D scene is on screen, so that videos
++  // keep their own shape.
++  if (REXCVAR_GET(present_ultrawide)) {
++    writable_properties.display_aspect_ratio_x = 21;
++    writable_properties.display_aspect_ratio_y = 9;
++  }
+   writable_properties.is_8bpc = false;
+   bool is_active = writable_properties.IsActive();
+   if (is_active) {
+diff -ruN a/src/ui/vulkan/vulkan_presenter.cpp b/src/ui/vulkan/vulkan_presenter.cpp
+--- a/src/ui/vulkan/vulkan_presenter.cpp	2026-12-06 23:14:41.234309200 -0600
++++ b/src/ui/vulkan/vulkan_presenter.cpp	2026-12-06 23:14:40.583803800 -0600
+@@ -10,9 +10,11 @@
+  */
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
+@@ -58,6 +60,10 @@
+ REXCVAR_DEFINE_BOOL(vulkan_allow_present_mode_fifo_relaxed, true, "UI/Vulkan",
+                     "Allow FIFO relaxed present mode");
+ 
++REXCVAR_DECLARE(bool, present_ultrawide);
++REXCVAR_DECLARE(bool, present_ultrawide_sweep);
++REXCVAR_DECLARE(bool, present_boot_black);
++
+ namespace rex {
+ namespace ui {
+ namespace vulkan {
+@@ -2100,6 +2106,63 @@
+                                         letterbox_clear_vulkan_rectangles);
+             }
+             swapchain_image_clear_needed = false;
++            // OpenJam ultrawide: entering a match, hold the screen black for a
++            // beat (which swallows the game's own ~0.2 s black cut at tip-off),
++            // then wipe the black bars from the center outwards to reveal the
++            // 21:9 court. Menus are already 21:9 and never do this. Durations are
++            // tunable at run time without a rebuild: NBAJAM_SWEEP_HOLD_MS (black
++            // hold) and NBAJAM_SWEEP_MS (wipe-open duration).
++            {
++              static bool sweep_was_armed = false;
++              static std::chrono::steady_clock::time_point sweep_start;
++              const bool armed = REXCVAR_GET(present_ultrawide_sweep);
++              if (armed && !sweep_was_armed) sweep_start = std::chrono::steady_clock::now();
++              sweep_was_armed = armed;
++
++              auto env_ms = [](const char* name, float fallback) {
++                const char* v = std::getenv(name);
++                if (!v) return fallback;
++                const float x = float(std::atof(v));
++                return (x >= 0.0f && x <= 10000.0f) ? x : fallback;
++              };
++              const float hold = env_ms("NBAJAM_SWEEP_HOLD_MS", 900.0f) / 1000.0f;
++              const float open = env_ms("NBAJAM_SWEEP_MS", 550.0f) / 1000.0f;
++
++              // cover = fraction of each half of the screen hidden by black:
++              // 1.0 = fully black, 0.0 = fully revealed (21:9).
++              float cover = 0.0f;
++              if (armed) {
++                const float e = std::chrono::duration<float>(
++                                    std::chrono::steady_clock::now() - sweep_start).count();
++                if (e < hold) {
++                  cover = 1.0f;  // full black, hides the game's own cut
++                } else if (e < hold + open && open > 0.0f) {
++                  const float t = (e - hold) / open;
++                  cover = 1.0f - t * t * (3.0f - 2.0f * t);  // ease the wipe open
++                } else {
++                  cover = 0.0f;
++                }
++              }
++              if (REXCVAR_GET(present_boot_black)) cover = 1.0f;
++              const VkExtent2D extent = paint_context_.swapchain_extent;
++              if (cover > 0.0f) {
++                const uint32_t bar =
++                    uint32_t(float(extent.width) * 0.5f * cover);  // each side
++                if (bar) {
++                  VkClearRect curtain[2];
++                  for (int side = 0; side < 2; ++side) {
++                    curtain[side].rect.offset.x = side ? int32_t(extent.width - bar) : 0;
++                    curtain[side].rect.offset.y = 0;
++                    curtain[side].rect.extent.width = bar;
++                    curtain[side].rect.extent.height = extent.height;
++                    curtain[side].baseArrayLayer = 0;
++                    curtain[side].layerCount = 1;
++                  }
++                  dfn.vkCmdClearAttachments(draw_command_buffer, 1,
++                                            &swapchain_image_clear_attachment, 2, curtain);
++                }
++              }
++            }
+           } else {
+             // Still need the swapchain pass to be open for UI drawing.
+             dfn.vkCmdEndRenderPass(draw_command_buffer);
