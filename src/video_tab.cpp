@@ -162,7 +162,7 @@ void NbaVideoTabName(PPCRegister& r6, PPCRegister& r28) {
 
 void NbaVideoTabMessage(PPCRegister& r6, PPCRegister& r28) {
   if (r28.u32 == kVideoTab) {
-    r6.u64 = Text("Output resolution, render scale and refresh rate apply after restart.");
+    r6.u64 = Text("Render scale and refresh rate apply after restart.");
   }
 }
 

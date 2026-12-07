@@ -26,6 +26,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -36,6 +37,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <rex/cvar.h>
@@ -46,6 +48,9 @@
 REXCVAR_DEFINE_BOOL(match_display_refresh, false, "Display",
                     "Match the game's refresh rate to the display at startup")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(ultrawide, false, "Display",
+                    "21:9 ultrawide: a wider camera, shown without stretching");
 
 namespace {
 
@@ -58,7 +63,8 @@ struct Size {
 // 1280x800 is a Steam Deck's screen. The game draws itself at whatever shape
 // it is given, so that one fills the Deck with no bars and nothing stretched.
 constexpr Size kSizes[] = {{1280, 720}, {1280, 800}, {1600, 900},
-                           {1920, 1080}, {2560, 1440}, {3840, 2160}};
+                           {1920, 1080}, {2560, 1080}, {2560, 1440},
+                           {3440, 1440}, {3840, 2160}};
 constexpr int kScales[] = {1, 2, 3};
 
 std::filesystem::path SettingsFile() {
@@ -192,6 +198,12 @@ bool g_taken = false;
 int g_size_running = 0, g_size_next = 0;
 int g_scale_running = 0, g_scale_next = 0;
 bool g_refresh_running = false;
+// DISPLAY as last chosen. The switch itself runs later on the UI thread, so the
+// screen must not read the old value back from the cvar in the meantime.
+int g_display_next = 0;
+std::chrono::steady_clock::time_point g_display_changed{};
+unsigned g_display_request = 0;  // only the newest choice is applied
+unsigned g_resize_request = 0;
 
 int SizeIndex(int w, int h) {
   if (w <= 0 || h <= 0) return 0;  // the runtime's default is 1280x720
@@ -211,6 +223,7 @@ int ScaleIndex(int s) {
 void Take() {
   if (g_taken) return;
   g_taken = true;
+  g_display_next = rex::cvar::Query<bool>("fullscreen") ? 1 : 0;
   g_size_running = g_size_next =
       SizeIndex(rex::cvar::Query<int32_t>("window_width"),
                 rex::cvar::Query<int32_t>("window_height"));
@@ -218,7 +231,7 @@ void Take() {
       ScaleIndex(rex::cvar::Query<int32_t>("resolution_scale"));
 }
 
-enum Row { kDisplay, kWindow, kSharpness, kShape, kVsync, kRefreshRate, kRows };
+enum Row { kDisplay, kWindow, kSharpness, kShape, kUltrawide, kVsync, kRefreshRate, kRows };
 
 const char* Bool(bool b) { return b ? "true" : "false"; }
 
@@ -231,7 +244,11 @@ std::vector<NbaVideoRow> NbaVideoRows() {
 
   rows[kDisplay].name = "DISPLAY";
   rows[kDisplay].choices = {"WINDOW", "FULLSCREEN"};
-  rows[kDisplay].at = rex::cvar::Query<bool>("fullscreen") ? 1 : 0;
+  // Once a switch has settled, follow the cvar (the window can change by itself).
+  if (std::chrono::steady_clock::now() - g_display_changed > std::chrono::seconds(2)) {
+    g_display_next = rex::cvar::Query<bool>("fullscreen") ? 1 : 0;
+  }
+  rows[kDisplay].at = g_display_next;
 
   rows[kWindow].name = "OUTPUT RESOLUTION";
   for (const Size& s : kSizes) {
@@ -240,7 +257,6 @@ std::vector<NbaVideoRow> NbaVideoRows() {
     rows[kWindow].choices.push_back(buf);
   }
   rows[kWindow].at = g_size_next;
-  rows[kWindow].restart = true;
 
   rows[kSharpness].name = "RENDER SCALE";
   rows[kSharpness].choices = {"ORIGINAL (1X)", "HIGH (2X)", "ULTRA (3X)"};
@@ -250,6 +266,10 @@ std::vector<NbaVideoRow> NbaVideoRows() {
   rows[kShape].name = "PICTURE";
   rows[kShape].choices = {"KEEP SHAPE", "STRETCH"};
   rows[kShape].at = rex::cvar::Query<bool>("present_letterbox") ? 0 : 1;
+
+  rows[kUltrawide].name = "21:9 ULTRAWIDE";
+  rows[kUltrawide].choices = {"OFF", "ON"};
+  rows[kUltrawide].at = rex::cvar::Query<bool>("ultrawide") ? 1 : 0;
 
   rows[kVsync].name = "VSYNC";
   rows[kVsync].choices = {"ON", "OFF"};
@@ -270,6 +290,7 @@ namespace {
 // window down with it: the runtime resizes the window from inside the
 // setting's change notice, which has to happen on the thread that owns it.
 std::function<void(std::function<void()>)> g_ui;
+std::function<void(int, int)> g_resize;
 
 void Live(const char* key, bool value) {
   auto set = [key = std::string(key), value] {
@@ -289,7 +310,18 @@ void Set(int row, int at) {
   switch (row) {
     case kDisplay: {
       const bool on = at == 1;
-      Live("fullscreen", on);
+      g_display_changed = std::chrono::steady_clock::now();
+      g_display_next = on ? 1 : 0;
+      REXLOG_INFO("video: display set to {}", on ? "fullscreen" : "window");
+      // Going to a window stalls the game for a moment. Done while the button
+      // is still down, the screen repeats the press and, with two choices,
+      // lands back on the old one. So switch shortly after the press.
+      const unsigned request = ++g_display_request;
+      std::thread([on, request] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(600));
+        std::lock_guard<std::mutex> guard(g_lock);
+        if (request == g_display_request) Live("fullscreen", on);
+      }).detach();
       WriteKeys({{"fullscreen", Bool(on)}});
       break;
     }
@@ -298,6 +330,17 @@ void Set(int row, int at) {
       const Size s = kSizes[g_size_next];
       WriteKeys({{"window_width", std::to_string(s.w)},
                  {"window_height", std::to_string(s.h)}});
+      if (g_ui && g_resize) {
+        // After the press, as for DISPLAY: a stall would repeat the button.
+        const unsigned request = ++g_resize_request;
+        std::thread([s, request] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(600));
+          std::lock_guard<std::mutex> guard(g_lock);
+          if (request == g_resize_request) {
+            g_ui([resize = g_resize, s] { resize(s.w, s.h); });
+          }
+        }).detach();
+      }
       break;
     }
     case kSharpness: {
@@ -314,6 +357,12 @@ void Set(int row, int at) {
       const bool keep = at == 0;
       Live("present_letterbox", keep);
       WriteKeys({{"present_letterbox", Bool(keep)}});
+      break;
+    }
+    case kUltrawide: {
+      const bool on = at == 1;
+      Live("ultrawide", on);
+      WriteKeys({{"ultrawide", Bool(on)}});
       break;
     }
     case kVsync: {
@@ -351,6 +400,7 @@ void NbaVideoReset() {
   Set(kWindow, NbaRunningOnSteamDeck() ? 1 : 0);   // 1280x800 on a Deck
   Set(kSharpness, 0);
   Set(kShape, 0);
+  Set(kUltrawide, 0);
   Set(kVsync, 0);
   Set(kRefreshRate, 0);
 }
@@ -358,6 +408,26 @@ void NbaVideoReset() {
 void NbaVideoUseUiThread(std::function<void(std::function<void()>)> run) {
   std::lock_guard<std::mutex> guard(g_lock);
   g_ui = std::move(run);
+}
+
+void NbaVideoUseResize(std::function<void(int, int)> resize) {
+  std::lock_guard<std::mutex> guard(g_lock);
+  g_resize = std::move(resize);
+}
+
+void NbaKeepGuestPictureShape() {
+  const int w = rex::cvar::Query<int32_t>("window_width");
+  const int h = rex::cvar::Query<int32_t>("window_height");
+  const auto* width = rex::cvar::GetFlagInfo("video_mode_width");
+  const auto* height = rex::cvar::GetFlagInfo("video_mode_height");
+  if (w <= 0 || h <= 0 || w * 9 <= h * 16 || !width || !height ||
+      width->source != rex::cvar::Source::kDefault ||
+      height->source != rex::cvar::Source::kDefault) {
+    return;
+  }
+  const_cast<rex::cvar::FlagEntry*>(width)->setter(std::to_string(h * 16 / 9));
+  const_cast<rex::cvar::FlagEntry*>(height)->setter(std::to_string(h));
+  REXLOG_INFO("video: {}x{} window, game picture kept at {}x{}", w, h, h * 16 / 9, h);
 }
 
 bool NbaVideoRestartPending() {

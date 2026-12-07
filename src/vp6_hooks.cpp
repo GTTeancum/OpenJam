@@ -54,6 +54,8 @@
 #include <string>
 #include <vector>
 
+void NbaVideoBlock();  // src/camera_probe.cpp
+
 namespace {
 
 template <typename T>
@@ -206,6 +208,7 @@ bool NbaVp6WriteBlock(PPCRegister& r3, PPCRegister& r4, PPCRegister& r5) {
   const uint32_t dst = r3.u32;
   const uint32_t block = r4.u32;
   const uint32_t stride = r5.u32;
+  NbaVideoBlock();  // a video frame is being decoded
 
   if (g_geometry || g_dump_at || g_dump_ms) {
     Observe(dst, stride);

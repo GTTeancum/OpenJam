@@ -37,6 +37,13 @@ void NbaVideoReset();
 // asked for.
 void NbaVideoUseUiThread(std::function<void(std::function<void()>)> run);
 
+// How to resize the window; called on the UI thread.
+void NbaVideoUseResize(std::function<void(int, int)> resize);
+
+// Before the guest starts: keep the game's picture 16:9 when the chosen window
+// is wider than that (the window size is otherwise taken as the video mode).
+void NbaKeepGuestPictureShape();
+
 // Whether anything chosen since launch is waiting for a restart.
 bool NbaVideoRestartPending();
 
