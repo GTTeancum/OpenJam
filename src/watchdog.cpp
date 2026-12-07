@@ -163,18 +163,12 @@ std::vector<std::string> StackOf(DWORD tid) {
 // needs. The layout is the MSVC ABI's, which clang follows on Windows: the
 // record carries the object, the throw description and the image base the
 // description's offsets are relative to.
-std::string ThrownThing(const EXCEPTION_RECORD* rec) {
-  constexpr DWORD kCppException = 0xE06D7363;
-  constexpr ULONG_PTR kMagic = 0x19930520;
-  if (!rec || rec->ExceptionCode != kCppException ||
-      rec->NumberParameters < 4 || rec->ExceptionInformation[0] != kMagic) {
-    return {};
-  }
-  const auto object = rec->ExceptionInformation[1];
-  const auto throw_info = rec->ExceptionInformation[2];
-  const auto base = rec->ExceptionInformation[3];
-  if (!object || !throw_info || !base) return {};
-  std::string types;
+// Clang 23 forbids __try in a function that also owns C++ objects requiring
+// unwinding (the std::string below), which the author's Clang 22 allowed. The
+// SEH-guarded read therefore lives in this helper, which owns no such object
+// itself and writes into the caller's string. Behaviour is unchanged.
+static void ReadThrownTypes(ULONG_PTR throw_info, ULONG_PTR object,
+                            ULONG_PTR base, std::string* types) {
   bool is_std = false;
   __try {
     // ThrowInfo: attributes, unwind, forward compat, catchable type array.
@@ -187,19 +181,34 @@ std::string ThrownThing(const EXCEPTION_RECORD* rec) {
       const auto* desc = reinterpret_cast<const char*>(base + type[1]);
       // TypeDescriptor: vtable, spare, then the decorated name.
       const char* name = desc + 2 * sizeof(void*);
-      if (!types.empty()) types += " < ";
-      types += name;
+      if (!types->empty()) *types += " < ";
+      *types += name;
       if (std::strcmp(name, ".?AVexception@std@@") == 0) is_std = true;
     }
     if (is_std) {
       const auto* e = reinterpret_cast<const std::exception*>(object);
-      types += " - \"";
-      types += e->what();
-      types += "\"";
+      *types += " - \"";
+      *types += e->what();
+      *types += "\"";
     }
   } __except (EXCEPTION_EXECUTE_HANDLER) {
-    types += " (could not read the rest)";
+    *types += " (could not read the rest)";
   }
+}
+
+std::string ThrownThing(const EXCEPTION_RECORD* rec) {
+  constexpr DWORD kCppException = 0xE06D7363;
+  constexpr ULONG_PTR kMagic = 0x19930520;
+  if (!rec || rec->ExceptionCode != kCppException ||
+      rec->NumberParameters < 4 || rec->ExceptionInformation[0] != kMagic) {
+    return {};
+  }
+  const auto object = rec->ExceptionInformation[1];
+  const auto throw_info = rec->ExceptionInformation[2];
+  const auto base = rec->ExceptionInformation[3];
+  if (!object || !throw_info || !base) return {};
+  std::string types;
+  ReadThrownTypes(throw_info, object, base, &types);
   return types;
 }
 
